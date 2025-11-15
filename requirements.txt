@@ -1,0 +1,5 @@
+capstone>=4.0.2
+pefile>=2023.2.7
+pyelftools>=0.29
+# GUI dependencies (tkinter is included with Python by default)
+# No additional GUI dependencies needed for basic tkinter interface
