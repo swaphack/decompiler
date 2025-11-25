@@ -35,7 +35,7 @@ class FunctionDetailsDialog:
         self.assembly_parser = None
         if create_assembly_parser:
             try:
-                self.assembly_parser = create_assembly_parser()
+                self.assembly_parser = create_assembly_parser(func.platform)
             except Exception:
                 self.assembly_parser = None
     
@@ -61,6 +61,9 @@ class FunctionDetailsDialog:
         
         # Call Graph tab
         self._create_call_graph_tab(notebook)
+        
+        # Function Call tab (NEW)
+        self._create_function_call_tab(notebook)
     
     def _create_basic_info_tab(self, notebook):
         """Create the basic information tab"""
@@ -487,3 +490,383 @@ Functions called by this function ({len(self.func.calls)}):
                 lines.append("    return 0;  // Default return value")
         
         return lines
+    
+    def _create_function_call_tab(self, notebook):
+        """Create the function call tab with parameter input and result display"""
+        call_frame = ttk.Frame(notebook)
+        notebook.add(call_frame, text="Function Call")
+        
+        # Main container with paned window for input/output
+        paned = ttk.PanedWindow(call_frame, orient=tk.VERTICAL)
+        paned.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # Top frame: Parameters input
+        input_frame = ttk.LabelFrame(paned, text="Function Parameters", padding=10)
+        paned.add(input_frame, weight=1)
+        
+        # Create canvas and scrollbar for parameters
+        canvas = tk.Canvas(input_frame, height=200)
+        scrollbar = ttk.Scrollbar(input_frame, orient="vertical", command=canvas.yview)
+        scrollable_frame = ttk.Frame(canvas)
+        
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        # Store parameter entry widgets
+        self.param_entries = []
+        
+        # Function info
+        info_frame = ttk.Frame(scrollable_frame)
+        info_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        ttk.Label(info_frame, text=f"Function: {self.func.actual_name}", 
+                 font=("Consolas", 10, "bold")).pack(anchor=tk.W)
+        ttk.Label(info_frame, text=f"Return Type: {self.func.return_type.value}", 
+                 font=("Consolas", 9)).pack(anchor=tk.W)
+        
+        if not self.func.is_imported and not self.func.is_exported:
+            ttk.Label(info_frame, text="Note: This function is internal (not exported)", 
+                     font=("Consolas", 8), foreground="orange").pack(anchor=tk.W)
+        
+        # Parameter input fields
+        if self.func.parameters:
+            params_label_frame = ttk.LabelFrame(scrollable_frame, text=f"Parameters ({len(self.func.parameters)})", 
+                                               padding=5)
+            params_label_frame.pack(fill=tk.X, pady=5)
+            
+            for i, param in enumerate(self.func.parameters):
+                param_frame = ttk.Frame(params_label_frame)
+                param_frame.pack(fill=tk.X, pady=2)
+                
+                # Parameter label
+                param_type = param.data_type_string()
+                param_name = param.name if param.name else f"param{i}"
+                label_text = f"{i+1}. {param_type} {param_name}"
+                
+                ttk.Label(param_frame, text=label_text, width=30, anchor=tk.W).pack(side=tk.LEFT, padx=5)
+                
+                # Parameter input field
+                entry = ttk.Entry(param_frame, width=40)
+                entry.pack(side=tk.LEFT, padx=5, fill=tk.X, expand=True)
+                
+                # Set default value if available
+                if param.default_value:
+                    entry.insert(0, param.default_value)
+                else:
+                    # Suggest default based on type
+                    default_val = self._get_default_value_for_type(param.data_type)
+                    entry.insert(0, default_val)
+                
+                # Store reference
+                self.param_entries.append({
+                    'param': param,
+                    'entry': entry,
+                    'index': i
+                })
+                
+                # Add hint
+                hint_text = self._get_type_hint(param.data_type)
+                if hint_text:
+                    ttk.Label(param_frame, text=hint_text, font=("Consolas", 7), 
+                             foreground="gray").pack(side=tk.LEFT, padx=5)
+        else:
+            ttk.Label(scrollable_frame, text="This function takes no parameters", 
+                     font=("Consolas", 9), foreground="gray").pack(pady=20)
+        
+        # Call button frame
+        button_frame = ttk.Frame(scrollable_frame)
+        button_frame.pack(fill=tk.X, pady=10)
+        
+        self.call_button = ttk.Button(button_frame, text="Call Function", 
+                                      command=self._execute_function_call)
+        self.call_button.pack(side=tk.LEFT, padx=5)
+        
+        ttk.Button(button_frame, text="Reset Parameters", 
+                  command=self._reset_parameters).pack(side=tk.LEFT, padx=5)
+        
+        ttk.Button(button_frame, text="Load Example", 
+                  command=self._load_example_parameters).pack(side=tk.LEFT, padx=5)
+        
+        # Bottom frame: Results
+        result_frame = ttk.LabelFrame(paned, text="Execution Results", padding=10)
+        paned.add(result_frame, weight=2)
+        
+        # Result text area
+        self.result_text = scrolledtext.ScrolledText(result_frame, wrap=tk.WORD, 
+                                                     font=("Consolas", 9), height=15)
+        self.result_text.pack(fill=tk.BOTH, expand=True)
+        
+        # Initial message
+        welcome_text = """Welcome to Function Call Interface
+=====================================
+
+This interface allows you to:
+1. Set input parameters for the function
+2. Execute the function (if it's exported and available)
+3. View the return value and any output
+
+Instructions:
+- Fill in the parameter values above
+- Click "Call Function" to execute
+- Results will appear here
+
+Note: Function calling requires:
+  • The library to be loaded in memory
+  • The function to be exported
+  • Compatible calling conventions
+"""
+        self.result_text.insert(1.0, welcome_text)
+        self.result_text.config(state=tk.DISABLED)
+    
+    def _get_default_value_for_type(self, data_type):
+        """Get a sensible default value for a parameter type"""
+        if hasattr(data_type, 'value'):
+            type_val = data_type.value.lower()
+        else:
+            type_val = str(data_type).lower()
+        
+        if 'int' in type_val:
+            return "0"
+        elif 'float' in type_val or 'double' in type_val:
+            return "0.0"
+        elif 'char' in type_val:
+            if '*' in type_val or 'pointer' in type_val:
+                return '""'  # String
+            else:
+                return "'\\0'"
+        elif 'bool' in type_val:
+            return "false"
+        elif 'pointer' in type_val or '*' in type_val:
+            return "NULL"
+        else:
+            return "0"
+    
+    def _get_type_hint(self, data_type):
+        """Get a hint for the parameter type"""
+        if hasattr(data_type, 'value'):
+            type_val = data_type.value.lower()
+        else:
+            type_val = str(data_type).lower()
+        
+        if 'int' in type_val:
+            return "(integer)"
+        elif 'float' in type_val or 'double' in type_val:
+            return "(decimal)"
+        elif 'char' in type_val and ('*' in type_val or 'pointer' in type_val):
+            return "(string)"
+        elif 'bool' in type_val:
+            return "(true/false)"
+        elif 'pointer' in type_val:
+            return "(address/NULL)"
+        return ""
+    
+    def _reset_parameters(self):
+        """Reset all parameter entries to default values"""
+        for entry_info in self.param_entries:
+            entry = entry_info['entry']
+            param = entry_info['param']
+            
+            entry.delete(0, tk.END)
+            if param.default_value:
+                entry.insert(0, param.default_value)
+            else:
+                default_val = self._get_default_value_for_type(param.data_type)
+                entry.insert(0, default_val)
+    
+    def _load_example_parameters(self):
+        """Load example parameter values"""
+        for entry_info in self.param_entries:
+            entry = entry_info['entry']
+            param = entry_info['param']
+            index = entry_info['index']
+            
+            entry.delete(0, tk.END)
+            
+            # Generate example values
+            if hasattr(param.data_type, 'value'):
+                type_val = param.data_type.value.lower()
+            else:
+                type_val = str(param.data_type).lower()
+            
+            if 'int' in type_val:
+                entry.insert(0, str(index + 1))
+            elif 'float' in type_val or 'double' in type_val:
+                entry.insert(0, str((index + 1) * 1.5))
+            elif 'char' in type_val and ('*' in type_val or 'pointer' in type_val):
+                entry.insert(0, f'"Example string {index + 1}"')
+            elif 'bool' in type_val:
+                entry.insert(0, "true" if index % 2 == 0 else "false")
+            else:
+                entry.insert(0, str(index + 1))
+    
+    def _execute_function_call(self):
+        """Execute the function with the provided parameters"""
+        self.result_text.config(state=tk.NORMAL)
+        self.result_text.delete(1.0, tk.END)
+        
+        # Collect parameters
+        params_values = []
+        for entry_info in self.param_entries:
+            value = entry_info['entry'].get()
+            param = entry_info['param']
+            params_values.append({
+                'name': param.name,
+                'type': param.data_type_string(),
+                'value': value
+            })
+        
+        # Display execution header
+        result_lines = []
+        result_lines.append("=" * 70)
+        result_lines.append(f"Function Call: {self.func.actual_name}")
+        result_lines.append("=" * 70)
+        result_lines.append("")
+        
+        # Display parameters
+        result_lines.append("Input Parameters:")
+        if params_values:
+            for i, pv in enumerate(params_values):
+                result_lines.append(f"  {i+1}. {pv['type']} {pv['name']} = {pv['value']}")
+        else:
+            result_lines.append("  (no parameters)")
+        result_lines.append("")
+        
+        # Try to call the function
+        result_lines.append("-" * 70)
+        result_lines.append("Execution:")
+        result_lines.append("-" * 70)
+        result_lines.append("")
+
+        is_exported = self.func.is_exported
+        is_exported = True
+        
+        try:
+            # Import function caller
+            from core.functions.functions_call import FunctionCallerManager
+            from platforms.types import Platform
+            
+            if not hasattr(self.decompiler, 'current_file') or not self.decompiler.current_file:
+                result_lines.append("[ERROR] No file loaded")
+                result_lines.append("")
+                result_lines.append("Please load a binary file first.")
+            elif not is_exported:
+                result_lines.append("[INFO] Function is not exported")
+                result_lines.append("")
+                result_lines.append("This function is internal and cannot be called directly.")
+                result_lines.append("Only exported functions can be called dynamically.")
+                result_lines.append("")
+                result_lines.append("Simulation mode:")
+                result_lines.append(f"  Function: {self.func.actual_name}")
+                result_lines.append(f"  Address: 0x{self.func.address:x}")
+                result_lines.append(f"  Parameters: {len(params_values)}")
+                result_lines.append("")
+                result_lines.append("  [Simulated execution - no actual call made]")
+                
+                # Simulate result based on return type
+                if self.func.return_type.value != 'void':
+                    result_lines.append("")
+                    result_lines.append(f"Simulated Return Value: <{self.func.return_type.value}>")
+            else:
+                # Try to actually call the function
+                result_lines.append(f"[INFO] Attempting to call function at 0x{self.func.address:x}")
+                result_lines.append("")
+                
+                # Get platform
+                file_info = self.decompiler.analyze_file(self.decompiler.current_file)
+                platform = Platform(file_info['platform'])
+                
+                # Create caller manager
+                caller_manager = FunctionCallerManager()
+                
+                # Load library
+                result_lines.append(f"Loading library: {self.decompiler.current_file}")
+                caller = caller_manager.get_caller(
+                    self.decompiler.current_file,
+                    platform
+                )
+                
+                if caller:
+                    result_lines.append("[OK] Library loaded successfully")
+                    result_lines.append("")
+                    
+                    # Convert parameter values
+                    converted_params = []
+                    for pv in params_values:
+                        value_str = pv['value'].strip()
+                        # Basic type conversion
+                        if 'int' in pv['type'].lower():
+                            try:
+                                converted_params.append(int(value_str))
+                            except:
+                                converted_params.append(0)
+                        elif 'float' in pv['type'].lower() or 'double' in pv['type'].lower():
+                            try:
+                                converted_params.append(float(value_str))
+                            except:
+                                converted_params.append(0.0)
+                        elif 'char' in pv['type'].lower() and '*' in pv['type']:
+                            # String - remove quotes if present
+                            if value_str.startswith('"') and value_str.endswith('"'):
+                                value_str = value_str[1:-1]
+                            converted_params.append(value_str.encode('utf-8'))
+                        else:
+                            # Try as integer
+                            try:
+                                converted_params.append(int(value_str))
+                            except:
+                                converted_params.append(0)
+                    
+                    # Call function
+                    result_lines.append("Calling function...")
+                    return_value = caller.call_function(
+                        self.func.name,
+                        self.func.return_type,
+                        converted_params
+                    )
+                    
+                    result_lines.append("[OK] Function executed successfully")
+                    result_lines.append("")
+                    result_lines.append("-" * 70)
+                    result_lines.append("Return Value:")
+                    result_lines.append("-" * 70)
+                    result_lines.append(f"  Type: {self.func.return_type.value}")
+                    result_lines.append(f"  Value: {return_value}")
+                else:
+                    result_lines.append("[ERROR] Failed to load library")
+                    result_lines.append("")
+                    result_lines.append("The library could not be loaded for dynamic calling.")
+                    result_lines.append("This may be due to:")
+                    result_lines.append("  - Missing dependencies")
+                    result_lines.append("  - Incompatible platform")
+                    result_lines.append("  - File format issues")
+        
+        except ImportError as e:
+            result_lines.append("[ERROR] Function calling module not available")
+            result_lines.append("")
+            result_lines.append(f"Import error: {e}")
+            result_lines.append("")
+            result_lines.append("The function calling feature requires the functions_call module.")
+        
+        except Exception as e:
+            result_lines.append(f"[ERROR] {type(e).__name__}: {e}")
+            result_lines.append("")
+            result_lines.append("Function call failed. Details:")
+            import traceback
+            result_lines.append(traceback.format_exc())
+        
+        # Display results
+        result_lines.append("")
+        result_lines.append("=" * 70)
+        result_lines.append("Execution Complete")
+        result_lines.append("=" * 70)
+        
+        self.result_text.insert(1.0, "\n".join(result_lines))
+        self.result_text.config(state=tk.DISABLED)

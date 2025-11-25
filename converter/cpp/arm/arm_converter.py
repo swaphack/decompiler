@@ -8,8 +8,8 @@ Converts ARM and ARM64 assembly instructions to equivalent C/C++ code.
 """
 
 from typing import List, Optional
-from .base_converter import BaseAssemblyToCConverter
-from ..converters import Register
+from ..base_converter import BaseAssemblyToCConverter
+from ...converters import Register
 
 
 class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
@@ -76,6 +76,24 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
             "    cpsr.negative_flag = (result & 0x80000000) != 0;",
             "}",
             "",
+            "void set_flags_add(uint32_t op1, uint32_t op2, uint32_t result) {",
+            "    cpsr.zero_flag = (result == 0);",
+            "    cpsr.negative_flag = (result & 0x80000000) != 0;",
+            "    // Carry: unsigned overflow",
+            "    cpsr.carry_flag = (result < op1);",
+            "    // Overflow: signed overflow (same sign inputs, different sign output)",
+            "    cpsr.overflow_flag = ((op1 ^ result) & (op2 ^ result) & 0x80000000) != 0;",
+            "}",
+            "",
+            "void set_flags_sub(uint32_t op1, uint32_t op2, uint32_t result) {",
+            "    cpsr.zero_flag = (result == 0);",
+            "    cpsr.negative_flag = (result & 0x80000000) != 0;",
+            "    // Carry: NOT borrow (op1 >= op2)",
+            "    cpsr.carry_flag = (op1 >= op2);",
+            "    // Overflow: signed overflow (different sign inputs, op1 sign != result sign)",
+            "    cpsr.overflow_flag = ((op1 ^ op2) & (op1 ^ result) & 0x80000000) != 0;",
+            "}",
+            "",
             "uint32_t read_memory(uint32_t address, int size) {",
             "    if (address >= sizeof(memory)) return 0;",
             "    uint32_t value = 0;",
@@ -112,8 +130,14 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
     
     def _convert_arm_instruction(self, line: str) -> str:
         """Convert ARM assembly instruction to C code"""
-        # Handle tab-separated format: "b5 03 af 2d stchs\tp3, c0, [pc, #0x2d4]!"
-        # Also handle space-separated format: "0x1fbc5ad: b5 03 af 2d stchs p3, c0, [pc, #0x2d4]!"
+        # Handle various formats:
+        # 1. "0x1000: mov r0, #10"
+        # 2. "0x1000: 0a 00 a0 e3 mov r0, #10"
+        # 3. "mov r0, #10"
+        # 4. Tab-separated format
+        
+        instruction = None
+        operands = ""
         
         # First, split by tab to separate instruction from operands if tab exists
         if '\t' in line:
@@ -125,7 +149,6 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
                 
                 # Parse first part to find instruction
                 first_parts = first_part.split()
-                instruction = None
                 instruction_idx = 0
                 
                 # Skip address if present (format: 0x...:)
@@ -161,9 +184,39 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
                 parts = line.split()
                 instruction, operands = self._parse_instruction_from_parts(parts)
         else:
-            # Space-separated format
+            # Space-separated format - parse more carefully
+            # Split into parts
             parts = line.split()
-            instruction, operands = self._parse_instruction_from_parts(parts)
+            if not parts:
+                return ""
+            
+            # Try to find instruction mnemonic
+            instruction_idx = 0
+            
+            # Skip address (0x...:)
+            if parts and ':' in parts[0]:
+                instruction_idx = 1
+            
+            # Skip hex bytes (groups of 2-char hex)
+            while instruction_idx < len(parts):
+                part = parts[instruction_idx]
+                # Check if it's a hex byte
+                if len(part) == 2 and all(c in '0123456789abcdefABCDEF' for c in part):
+                    instruction_idx += 1
+                elif ':' in part:
+                    instruction_idx += 1
+                else:
+                    # This should be the instruction
+                    break
+            
+            # Get instruction
+            if instruction_idx < len(parts):
+                instruction = parts[instruction_idx]
+                # Get operands (everything after instruction)
+                if instruction_idx + 1 < len(parts):
+                    # Join remaining parts, handling commas properly
+                    operand_parts = parts[instruction_idx + 1:]
+                    operands = ' '.join(operand_parts)
         
         if not instruction:
             return f"    // {line}"
@@ -222,19 +275,38 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         conditional_suffixes = ['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 
                                'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'hs', 'lo']
         condition = None
+        
+        # List of known base instructions - check if removing suffix gives a valid base
+        known_bases = ['mov', 'mvn', 'add', 'adc', 'sub', 'sbc', 'rsb', 'rsc', 'mul', 'mla',
+                      'and', 'orr', 'eor', 'bic', 'cmp', 'cmn', 'tst', 'teq',
+                      'ldr', 'str', 'ldm', 'stm', 'ldrb', 'strb', 'ldrh', 'strh',
+                      'b', 'bl', 'bx', 'blx', 'push', 'pop',
+                      'lsl', 'lsr', 'asr', 'ror', 'rrx']
+        
         for suffix in conditional_suffixes:
             if base_instruction.endswith(suffix) and len(base_instruction) > len(suffix):
-                condition = suffix
-                base_instruction = base_instruction[:-len(suffix)]
-                break
+                potential_base = base_instruction[:-len(suffix)]
+                # Only strip suffix if it results in a known instruction
+                if potential_base in known_bases:
+                    condition = suffix
+                    base_instruction = potential_base
+                    break
         
         # Data processing instructions
         if base_instruction == 'mov':
             return self.convert_mov(operands, condition)
+        elif base_instruction == 'mvn':
+            return self.convert_mvn(operands, condition)
         elif base_instruction == 'add':
             return self.convert_add(operands, condition)
+        elif base_instruction == 'adc':
+            return self.convert_adc(operands, condition)
         elif base_instruction == 'sub':
             return self.convert_sub(operands, condition)
+        elif base_instruction == 'sbc':
+            return self.convert_sbc(operands, condition)
+        elif base_instruction == 'rsb':
+            return self.convert_rsb(operands, condition)
         elif base_instruction == 'mul':
             return self.convert_mul(operands, condition)
         elif base_instruction == 'and':
@@ -243,10 +315,20 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
             return self.convert_or(operands, condition)
         elif base_instruction == 'eor':
             return self.convert_xor(operands, condition)
+        elif base_instruction == 'bic':
+            return self.convert_bic(operands, condition)
         elif base_instruction == 'cmp':
             return self.convert_cmp(operands, condition)
+        elif base_instruction == 'cmn':
+            return self.convert_cmn(operands, condition)
         elif base_instruction == 'tst':
             return self.convert_test(operands, condition)
+        elif base_instruction == 'teq':
+            return self.convert_teq(operands, condition)
+        
+        # Shift and rotate instructions
+        elif base_instruction in ['lsl', 'lsr', 'asr', 'ror']:
+            return self.convert_shift(base_instruction, operands, condition)
         
         # Memory instructions
         elif base_instruction in ['ldr', 'str']:
@@ -287,7 +369,8 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         src = parts[1]
         dest_var = self.operand_to_c_var(dest)
         src_expr = self.operand_to_c_expr(src)
-        return f"{dest_var} = {src_expr};"
+        code = f"{dest_var} = {src_expr};"
+        return self._apply_condition(code, condition)
     
     def convert_add(self, operands: str, condition: Optional[str] = None) -> str:
         """Convert ADD instruction"""
@@ -301,7 +384,10 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         dest_var = self.operand_to_c_var(dest)
         src1_expr = self.operand_to_c_expr(src1)
         src2_expr = self.operand_to_c_expr(src2)
-        return f"{dest_var} = {src1_expr} + {src2_expr}; set_flags_from_result({dest_var});"
+        
+        # Use enhanced flag calculation for ADD
+        code = f"{{ uint32_t __op1 = {src1_expr}, __op2 = {src2_expr}; {dest_var} = __op1 + __op2; set_flags_add(__op1, __op2, {dest_var}); }}"
+        return self._apply_condition(code, condition)
     
     def convert_sub(self, operands: str, condition: Optional[str] = None) -> str:
         """Convert SUB instruction"""
@@ -315,7 +401,10 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         dest_var = self.operand_to_c_var(dest)
         src1_expr = self.operand_to_c_expr(src1)
         src2_expr = self.operand_to_c_expr(src2)
-        return f"{dest_var} = {src1_expr} - {src2_expr}; set_flags_from_result({dest_var});"
+        
+        # Use enhanced flag calculation for SUB
+        code = f"{{ uint32_t __op1 = {src1_expr}, __op2 = {src2_expr}; {dest_var} = __op1 - __op2; set_flags_sub(__op1, __op2, {dest_var}); }}"
+        return self._apply_condition(code, condition)
     
     def convert_mul(self, operands: str, condition: Optional[str] = None) -> str:
         """Convert MUL instruction"""
@@ -329,7 +418,8 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         dest_var = self.operand_to_c_var(dest)
         src1_expr = self.operand_to_c_expr(src1)
         src2_expr = self.operand_to_c_expr(src2)
-        return f"{dest_var} = {src1_expr} * {src2_expr}; set_flags_from_result({dest_var});"
+        code = f"{dest_var} = {src1_expr} * {src2_expr}; set_flags_from_result({dest_var});"
+        return self._apply_condition(code, condition)
     
     def convert_and(self, operands: str, condition: Optional[str] = None) -> str:
         """Convert AND instruction"""
@@ -343,7 +433,147 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         dest_var = self.operand_to_c_var(dest)
         src1_expr = self.operand_to_c_expr(src1)
         src2_expr = self.operand_to_c_expr(src2)
-        return f"{dest_var} = {src1_expr} & {src2_expr}; set_flags_from_result({dest_var});"
+        code = f"{dest_var} = {src1_expr} & {src2_expr}; set_flags_from_result({dest_var});"
+        return self._apply_condition(code, condition)
+    
+    def convert_or(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert ORR instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src1_expr} | {src2_expr}; set_flags_from_result({dest_var});"
+        return self._apply_condition(code, condition)
+    
+    def convert_xor(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert EOR (XOR) instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src1_expr} ^ {src2_expr}; set_flags_from_result({dest_var});"
+        return self._apply_condition(code, condition)
+    
+    def convert_mvn(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert MVN (Move NOT) instruction"""
+        parts = self.parse_operands(operands, 2)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src = parts[1]
+        dest_var = self.operand_to_c_var(dest)
+        src_expr = self.operand_to_c_expr(src)
+        code = f"{dest_var} = ~{src_expr};"
+        return self._apply_condition(code, condition)
+    
+    def convert_adc(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert ADC (Add with Carry) instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src1_expr} + {src2_expr} + cpsr.carry_flag;"
+        return self._apply_condition(code, condition)
+    
+    def convert_sbc(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert SBC (Subtract with Carry) instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src1_expr} - {src2_expr} - !cpsr.carry_flag;"
+        return self._apply_condition(code, condition)
+    
+    def convert_rsb(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert RSB (Reverse Subtract) instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src2_expr} - {src1_expr};"
+        return self._apply_condition(code, condition)
+    
+    def convert_bic(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert BIC (Bit Clear) instruction"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src1 = parts[1]
+        src2 = parts[2] if len(parts) > 2 else src1
+        
+        dest_var = self.operand_to_c_var(dest)
+        src1_expr = self.operand_to_c_expr(src1)
+        src2_expr = self.operand_to_c_expr(src2)
+        code = f"{dest_var} = {src1_expr} & ~{src2_expr};"
+        return self._apply_condition(code, condition)
+    
+    def convert_cmn(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert CMN (Compare Negative) instruction"""
+        parts = self.parse_operands(operands, 2)
+        if len(parts) < 2:
+            return None
+        op1_expr = self.operand_to_c_expr(parts[0])
+        op2_expr = self.operand_to_c_expr(parts[1])
+        code = f"{{ uint32_t __op1 = {op1_expr}, __op2 = {op2_expr}, __result = __op1 + __op2; set_flags_add(__op1, __op2, __result); }}"
+        return self._apply_condition(code, condition)
+    
+    def convert_teq(self, operands: str, condition: Optional[str] = None) -> str:
+        """Convert TEQ (Test Equivalence) instruction"""
+        parts = self.parse_operands(operands, 2)
+        if len(parts) < 2:
+            return None
+        op1_expr = self.operand_to_c_expr(parts[0])
+        op2_expr = self.operand_to_c_expr(parts[1])
+        code = f"set_flags_from_result({op1_expr} ^ {op2_expr});"
+        return self._apply_condition(code, condition)
+    
+    def convert_shift(self, shift_type: str, operands: str, condition: Optional[str] = None) -> str:
+        """Convert shift/rotate instructions (LSL, LSR, ASR, ROR)"""
+        parts = self.parse_operands(operands, 3)
+        if len(parts) < 2:
+            return None
+        dest = parts[0]
+        src = parts[1]
+        amount = parts[2] if len(parts) > 2 else "0"
+        
+        dest_var = self.operand_to_c_var(dest)
+        src_expr = self.operand_to_c_expr(src)
+        amount_expr = self.operand_to_c_expr(amount)
+        
+        shifted = self._apply_shift(src_expr, shift_type, amount_expr)
+        code = f"{dest_var} = {shifted};"
+        return self._apply_condition(code, condition)
     
     def convert_or(self, operands: str, condition: Optional[str] = None) -> str:
         """Convert ORR instruction"""
@@ -536,13 +766,45 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
                 base_var = self.reg_to_var.get(base, f"reg_{base}")
                 return f"{base_var} - {offset}"
         elif ',' in inner:
-            # Format: [r0, #4] or [r0, r1]
+            # Format: [r0, #4] or [r0, r1] or [r0, r1, lsl #2]
             parts = [p.strip() for p in inner.split(',')]
             if len(parts) >= 2:
                 base = parts[0]
-                offset = parts[1].lstrip('#')
-                if base in self.registers:
-                    base_var = self.reg_to_var.get(base, f"reg_{base}")
+                base_var = self.reg_to_var.get(base, f"reg_{base}") if base in self.registers else base
+                
+                # Check for shift operations in offset
+                if len(parts) >= 3:
+                    # Format: [r0, r1, lsl #2]
+                    offset_reg = parts[1]
+                    shift_type = parts[2] if len(parts) > 2 else None
+                    shift_amount = parts[3].lstrip('#') if len(parts) > 3 else None
+                    
+                    # Check if parts[2] contains shift type and amount together
+                    if shift_type and not shift_amount:
+                        # Split "lsl #2" into type and amount
+                        shift_parts = shift_type.split()
+                        if len(shift_parts) >= 2:
+                            shift_type = shift_parts[0]
+                            shift_amount = shift_parts[1].lstrip('#')
+                    
+                    if offset_reg in self.registers and shift_type:
+                        offset_var = self.reg_to_var.get(offset_reg, f"reg_{offset_reg}")
+                        if shift_amount:
+                            shifted_offset = self._apply_shift(offset_var, shift_type, shift_amount)
+                            return f"{base_var} + {shifted_offset}"
+                        else:
+                            return f"{base_var} + {offset_var}"
+                    else:
+                        # No valid shift, treat as simple offset
+                        offset = parts[1].lstrip('#')
+                        if offset in self.registers:
+                            offset_var = self.reg_to_var.get(offset, f"reg_{offset}")
+                            return f"{base_var} + {offset_var}"
+                        else:
+                            return f"{base_var} + {offset}"
+                else:
+                    # Simple format: [r0, #4] or [r0, r1]
+                    offset = parts[1].lstrip('#')
                     if offset in self.registers:
                         offset_var = self.reg_to_var.get(offset, f"reg_{offset}")
                         return f"{base_var} + {offset_var}"
@@ -591,139 +853,92 @@ class ARMAssemblyToCConverter(BaseAssemblyToCConverter):
         comment += " (ARM coprocessor - hardware-specific, cannot be converted to C)"
         
         return comment
-
-
-class ARM64AssemblyToCConverter(ARMAssemblyToCConverter):
-    """Converts ARM64 assembly code to C/C++ code"""
     
-    def setup_registers(self):
-        """Setup register mappings for ARM64"""
-        # ARM64 registers (x0-x31 for 64-bit, w0-w31 for 32-bit)
-        self.registers = {}
-        for i in range(32):
-            x_reg = f'x{i}'
-            w_reg = f'w{i}'
-            self.registers[x_reg] = Register(x_reg, 8)
-            self.registers[w_reg] = Register(w_reg, 4, x_reg)
+    def _apply_condition(self, code: str, condition: Optional[str] = None) -> str:
+        """Apply ARM condition code to generated C code"""
+        if not condition or condition == 'al':  # 'al' means always execute
+            return code
         
-        # Special ARM64 registers
-        self.registers['sp'] = Register('sp', 8)  # Stack pointer (64-bit)
-        self.registers['lr'] = Register('lr', 8, 'x30')  # Link register
-        self.registers['pc'] = Register('pc', 8)  # Program counter
+        # ARM condition codes mapping to C expressions
+        condition_map = {
+            'eq': 'cpsr.zero_flag',                    # Equal (Z set)
+            'ne': '!cpsr.zero_flag',                   # Not equal (Z clear)
+            'cs': 'cpsr.carry_flag',                   # Carry set / unsigned higher or same
+            'hs': 'cpsr.carry_flag',                   # Unsigned higher or same (alias for CS)
+            'cc': '!cpsr.carry_flag',                  # Carry clear / unsigned lower
+            'lo': '!cpsr.carry_flag',                  # Unsigned lower (alias for CC)
+            'mi': 'cpsr.negative_flag',                # Minus / negative (N set)
+            'pl': '!cpsr.negative_flag',               # Plus / positive or zero (N clear)
+            'vs': 'cpsr.overflow_flag',                # Overflow (V set)
+            'vc': '!cpsr.overflow_flag',               # No overflow (V clear)
+            'hi': '(cpsr.carry_flag && !cpsr.zero_flag)',  # Unsigned higher
+            'ls': '(!cpsr.carry_flag || cpsr.zero_flag)',  # Unsigned lower or same
+            'ge': '(cpsr.negative_flag == cpsr.overflow_flag)',  # Signed greater than or equal
+            'lt': '(cpsr.negative_flag != cpsr.overflow_flag)',  # Signed less than
+            'gt': '(!cpsr.zero_flag && (cpsr.negative_flag == cpsr.overflow_flag))',  # Signed greater than
+            'le': '(cpsr.zero_flag || (cpsr.negative_flag != cpsr.overflow_flag))',   # Signed less than or equal
+        }
         
-        # Register to C variable mapping
-        self.reg_to_var = {}
-        for i in range(32):
-            self.reg_to_var[f'x{i}'] = f'reg_x{i}'
-            self.reg_to_var[f'w{i}'] = f'reg_x{i}'  # w registers map to lower 32 bits of x registers
-        self.reg_to_var['sp'] = 'reg_sp'
-        self.reg_to_var['lr'] = 'reg_lr'
-        self.reg_to_var['pc'] = 'reg_pc'
+        condition_expr = condition_map.get(condition.lower())
+        if condition_expr:
+            # Wrap the code in an if statement
+            return f"if ({condition_expr}) {{ {code} }}"
+        else:
+            # Unknown condition, execute unconditionally with a comment
+            return f"{code}  // Unknown condition: {condition}"
     
-    def generate_c_headers(self) -> List[str]:
-        """Generate C/C++ headers and variable declarations"""
-        headers = [
-            "// Generated C code from ARM64 assembly disassembly",
-            "// Note: This is a best-effort conversion and may not be completely accurate",
-            "",
-            "#include <stdint.h>",
-            "#include <stdio.h>",
-            "#include <stdlib.h>",
-            "#include <string.h>",
-            "",
-            "// ARM64 Register variables",
-        ]
+    def _parse_shift_operand(self, operand: str) -> str:
+        """Parse operand with shift (e.g., 'r1, lsl #2')"""
+        # Handle shifted operands: r1, lsl #2
+        if ',' in operand:
+            parts = [p.strip() for p in operand.split(',')]
+            base_reg = parts[0]
+            
+            # Check if there's a shift operation
+            if len(parts) >= 2:
+                shift_parts = parts[1:]
+                shift_type = None
+                shift_amount = None
+                
+                # Parse shift type and amount
+                for part in shift_parts:
+                    part = part.strip().lower()
+                    if part in ['lsl', 'lsr', 'asr', 'ror', 'rrx']:
+                        shift_type = part
+                    elif part.startswith('#'):
+                        shift_amount = part[1:]
+                    elif part in self.registers:
+                        shift_amount = self.reg_to_var.get(part, f"reg_{part}")
+                
+                if shift_type and shift_amount:
+                    base_expr = self.operand_to_c_expr(base_reg)
+                    return self._apply_shift(base_expr, shift_type, shift_amount)
         
-        # Add register declarations (x0-x31, sp, lr, pc)
-        reg_decls = [f"reg_x{i}" for i in range(32)]
-        reg_decls.extend(["reg_sp", "reg_lr", "reg_pc"])
-        
-        headers.append(f"uint64_t {', '.join(reg_decls)} = 0;")
-        headers.extend([
-            "",
-            "// Flags register (NZCV)",
-            "struct {",
-            "    int negative_flag;",
-            "    int zero_flag;",
-            "    int carry_flag;",
-            "    int overflow_flag;",
-            "} nzcv = {0};",
-            "",
-            "// Memory simulation",
-            "uint8_t memory[0x100000];  // 1MB of simulated memory",
-            "",
-            "// Helper functions",
-            "void set_flags_from_result(uint64_t result) {",
-            "    nzcv.zero_flag = (result == 0);",
-            "    nzcv.negative_flag = (result & 0x8000000000000000ULL) != 0;",
-            "}",
-            "",
-            "uint64_t read_memory(uint64_t address, int size) {",
-            "    if (address >= sizeof(memory)) return 0;",
-            "    uint64_t value = 0;",
-            "    for (int i = 0; i < size && (address + i) < sizeof(memory); i++) {",
-            "        value |= (uint64_t)memory[address + i] << (i * 8);",
-            "    }",
-            "    return value;",
-            "}",
-            "",
-            "void write_memory(uint64_t address, uint64_t value, int size) {",
-            "    if (address >= sizeof(memory)) return;",
-            "    for (int i = 0; i < size && (address + i) < sizeof(memory); i++) {",
-            "        memory[address + i] = (value >> (i * 8)) & 0xFF;",
-            "    }",
-            "}",
-            "",
-            "int main() {",
-            "    // Initialize stack pointer",
-            "    reg_sp = 0x80000;",
-            "",
-            "    // Assembly code conversion begins here"
-        ])
-        return headers
+        return self.operand_to_c_expr(operand)
     
-    def operand_to_c_expr(self, operand: str) -> str:
-        """Convert an operand to a C expression (ARM64 version)"""
-        operand = operand.strip()
-        if operand in self.registers:
-            reg_var = self.reg_to_var.get(operand, f"reg_{operand}")
-            reg_size = self.registers[operand].size
-            if reg_size == 8:
-                return reg_var
-            elif reg_size == 4:
-                # w register - return lower 32 bits
-                return f"({reg_var} & 0xFFFFFFFF)"
-            return reg_var
-        if operand.startswith('[') and operand.endswith(']'):
-            addr_expr = self.address_to_c_expr(operand)
-            return f"read_memory({addr_expr}, 8)"
-        if operand.startswith('0x') or operand.startswith('#0x'):
-            return operand.lstrip('#')
-        elif operand.startswith('#') and operand[1:].isdigit():
-            return operand[1:]
-        elif operand.isdigit() or (operand.startswith('-') and operand[1:].isdigit()):
-            return operand
-        return self.clean_identifier(operand)
-    
-    def convert_memory(self, instruction: str, operands: str, condition: Optional[str] = None) -> str:
-        """Convert LDR/STR instruction (ARM64 version - 64-bit)"""
-        parts = operands.split(',', 1)
-        if len(parts) < 2:
-            return None
+    def _apply_shift(self, value_expr: str, shift_type: str, shift_amount: str) -> str:
+        """Apply shift operation to a value"""
+        shift_map = {
+            'lsl': '<<',   # Logical shift left
+            'lsr': '>>',   # Logical shift right (unsigned)
+            'asr': '>>',   # Arithmetic shift right (signed)
+            'ror': None,   # Rotate right (需要特殊处理)
+            'rrx': None,   # Rotate right with extend (需要特殊处理)
+        }
         
-        reg = parts[0].strip()
-        addr_expr = parts[1].strip()
-        
-        reg_var = self.operand_to_c_var(reg)
-        
-        # Parse address expression
-        if addr_expr.startswith('[') and addr_expr.endswith(']'):
-            addr_expr = addr_expr[1:-1].strip()
-        
-        addr_c_expr = self.address_to_c_expr(addr_expr)
-        
-        if instruction == 'ldr':
-            return f"{reg_var} = read_memory({addr_c_expr}, 8);"
-        else:  # str
-            return f"write_memory({addr_c_expr}, {reg_var}, 8);"
+        operator = shift_map.get(shift_type)
+        if operator:
+            if shift_type == 'asr':
+                # Arithmetic shift right - 需要确保是有符号类型
+                return f"((int32_t){value_expr} {operator} {shift_amount})"
+            else:
+                return f"({value_expr} {operator} {shift_amount})"
+        elif shift_type == 'ror':
+            # Rotate right - 使用位操作模拟
+            return f"(({value_expr} >> {shift_amount}) | ({value_expr} << (32 - {shift_amount})))"
+        elif shift_type == 'rrx':
+            # Rotate right with extend - 包含进位标志
+            return f"(({value_expr} >> 1) | (cpsr.carry_flag << 31))"
+        else:
+            return value_expr
 

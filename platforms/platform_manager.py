@@ -20,6 +20,15 @@ from .mac import MacOSHandler
 
 class PlatformManager:
     """Manages platform-specific binary file handlers"""
+
+    _instance = None
+
+    @staticmethod
+    def instance():
+        """Singleton instance of PlatformManager"""
+        if PlatformManager._instance is None:
+            PlatformManager._instance = PlatformManager()
+        return PlatformManager._instance
     
     def __init__(self):
         self.handlers = {
@@ -205,7 +214,7 @@ class PlatformManager:
                 else:
                     # Detect platform
                     architecture = self.detect_architecture(file_path, file_format)
-                    platform = self._map_to_platform(file_format, architecture)
+                    platform = PlatformManager.map_to_platform(file_format, architecture)
                     
                     # Create platform-specific analyzer and analyze
                     analyzer = SymbolAnalyzerFactory.create(platform)
@@ -224,7 +233,7 @@ class PlatformManager:
         
         return result if result is not None else ([], [], [])
     
-    def _map_to_platform(self, file_format: FileFormat, architecture: Architecture):
+    def map_to_platform(file_format: FileFormat, architecture: Architecture):
         """Map file format and architecture to Platform enum"""
         from .types import Platform
         

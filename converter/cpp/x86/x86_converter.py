@@ -8,8 +8,8 @@ Converts x86 and x86_64 assembly instructions to equivalent C/C++ code.
 """
 
 from typing import List, Optional
-from .base_converter import BaseAssemblyToCConverter
-from ..converters import Register
+from ..base_converter import BaseAssemblyToCConverter
+from ...converters import Register
 
 
 class X86AssemblyToCConverter(BaseAssemblyToCConverter):

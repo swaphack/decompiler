@@ -43,7 +43,7 @@ class Decompiler:
     
     def __init__(self, output_format: str = "text"):
         # Use the new platform manager instead of individual analyzers
-        self.platform_manager = PlatformManager()
+        self.platform_manager = PlatformManager.instance()
         # Keep legacy analyzer for backward compatibility
         self.analyzer = FileAnalyzer()
         self.disassembler = DisassemblerEngine() if CAPSTONE_AVAILABLE else None
@@ -69,12 +69,14 @@ class Decompiler:
         # Use platform manager for detection
         file_format = self.platform_manager.detect_file_format(file_path)
         architecture = self.platform_manager.detect_architecture(file_path, file_format)
+        platform = PlatformManager.map_to_platform(file_format, architecture)
         
         file_info = {
             'path': file_path,
             'size': os.path.getsize(file_path),
             'format': file_format.value,
             'architecture': architecture.value,
+            'platform': platform.value
         }
         
         self.logger.info(f"Analyzed file: {file_path}")
@@ -239,26 +241,7 @@ class Decompiler:
             architecture = self.platform_manager.detect_architecture(file_path, file_format)
             
             # Map to Platform enum (simplified mapping)
-            platform = Platform.UNKNOWN
-            if file_format == FileFormat.ELF:
-                if architecture == Architecture.X86_64:
-                    platform = Platform.LINUX_X86_64
-                elif architecture == Architecture.X86:
-                    platform = Platform.LINUX_X86
-                elif architecture == Architecture.ARM64:
-                    platform = Platform.LINUX_ARM64
-                elif architecture == Architecture.ARM:
-                    platform = Platform.LINUX_ARM
-            elif file_format == FileFormat.PE:
-                if architecture == Architecture.X86_64:
-                    platform = Platform.WINDOWS_X86_64
-                elif architecture == Architecture.X86:
-                    platform = Platform.WINDOWS_X86
-            elif file_format == FileFormat.MACH_O:
-                if architecture == Architecture.X86_64:
-                    platform = Platform.MACOS_X86_64
-                elif architecture == Architecture.ARM64:
-                    platform = Platform.MACOS_ARM64
+            platform = PlatformManager.map_to_platform(file_format, architecture)
             
             # Create platform-specific symbol analyzer
             symbol_analyzer = SymbolAnalyzerFactory.create(platform)

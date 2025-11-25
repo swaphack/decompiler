@@ -9,8 +9,8 @@ Factory for creating architecture-specific assembly to C/C++ converters.
 
 from typing import Optional, Union
 from .base_converter import BaseAssemblyToCConverter
-from .x86_converter import X86AssemblyToCConverter, X86_64AssemblyToCConverter
-from .arm_converter import ARMAssemblyToCConverter, ARM64AssemblyToCConverter
+from .x86 import X86AssemblyToCConverter, X86_64AssemblyToCConverter
+from .arm import ARMAssemblyToCConverter, ARM64AssemblyToCConverter
 
 # Lazy import to avoid circular dependencies
 try:
